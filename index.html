@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Gravar e Gerar Partitura (demo)</title>
+<style>
+  body { font-family:sans-serif; padding:16px; max-width:900px; margin:auto }
+  button { padding:12px 18px; font-size:16px; margin:6px }
+  #sheet { border:1px solid #ddd; padding:8px; margin-top:12px; }
+</style>
+</head>
+<body>
+  <h1>🎵 Gravar voz/violão → Partitura</h1>
+  <p>Grave uma melodia simples (monofônica). Depois clique "Gerar partitura" → exporte PDF.</p>
+
+  <button id="startBtn">▶️ Iniciar Gravação</button>
+  <button id="stopBtn" disabled>⏹️ Parar</button>
+  <button id="processBtn" disabled>📝 Gerar partitura</button>
+  <button id="downloadPdfBtn" disabled>📥 Baixar PDF</button>
+
+  <div id="log"></div>
+  <div id="sheet"></div>
+
+  <!-- Bibliotecas via CDN HTTPS -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/vexflow/4.0.3/vexflow-min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+  <script src="https://unpkg.com/ml5@0.12.2/dist/ml5.min.js"></script>
+
+  <script>
+  const startBtn = document.getElementById('startBtn');
+  const stopBtn = document.getElementById('stopBtn');
+  const processBtn = document.getElementById('processBtn');
+  const downloadPdfBtn = document.getElementById('downloadPdfBtn');
+  const log = document.getElementById('log');
+  const sheetDiv = document.getElementById('sheet');
+
+  let audioContext, micStream;
+  let pitch;
+  let recording = [];
+  let rafId;
+
+  // Caminho HTTPS para o modelo CREPE
+  const modelURL = 'https://cdn.jsdelivr.net/gh/ml5js/ml5-data/models/crepe/';
+
+  function logMsg(s){ log.innerText = s; }
+
+  startBtn.onclick = async () => {
+    startBtn.disabled = true;
+    stopBtn.disabled = false;
+    processBtn.disabled = true;
+    downloadPdfBtn.disabled = true;
+    logMsg('🔄 Obtendo microfone e inicializando...');
+
+    // Permissão microfone no celular requer HTTPS
+    audioContext = new (window.AudioContext || window.webkitAudioContext)();
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    micStream = stream;
+    const source = audioContext.createMediaStreamSource(stream);
+
+    logMsg('📦 Carregando modelo CREPE...');
+    pitch = await ml5.pitchDetection(modelURL, audioContext, stream, modelReady);
+  };
+
+  function modelReady(){
+    logMsg('✅ Modelo pronto. Capturando frequências...');
+    recording = [];
+    runPitchLoop();
+  }
+
+  async function runPitchLoop(){
+    if (!pitch) return;
+    const now = audioContext.currentTime;
+    pitch.getPitch(function(err, frequency){
+      if (!err && frequency){
+        recording.push({t: now, f: frequency});
+      } else {
+        recording.push({t: now, f: null});
+      }
+    });
+    rafId = setTimeout(runPitchLoop, 100);
+  }
+
+  stopBtn.onclick = () => {
+    stopBtn.disabled = true;
+    startBtn.disabled = false;
+    processBtn.disabled = false;
+    if (micStream){
+      micStream.getTracks().forEach(t => t.stop());
+      micStream = null;
+    }
+    if (rafId) clearTimeout(rafId);
+    logMsg(`⏹️ Gravação parada (${recording.length} amostras).`);
+  };
+
+  function freqToMidi(f){
+    if (!f) return null;
+    return Math.round(69 + 12 * Math.log2(f/440));
+  }
+
+  processBtn.onclick = () => {
+    if (!recording.length) return alert('Grave primeiro.');
+    logMsg('🎼 Processando gravação...');
+    const frames = recording;
+    const notes = [];
+    let current = null;
+    for (let i=0;i<frames.length;i++){
+      const m = freqToMidi(frames[i].f);
+      if (m === null){
+        if (current){ current.end = frames[i].t; notes.push(current); current=null; }
+        continue;
+      }
+      if (!current){
+        current = {midi: m, start: frames[i].t, end: frames[i].t};
+      } else {
+        if (Math.abs(m - current.midi) > 1.2){
+          current.end = frames[i].t;
+          notes.push(current);
+          current = {midi: m, start: frames[i].t, end: frames[i].t};
+        } else {
+          current.midi = Math.round((current.midi + m)/2);
+          current.end = frames[i].t;
+        }
+      }
+    }
+    if (current) notes.push(current);
+
+    const quantSize = 0.25;
+    const qnotes = notes.map(n => {
+      const dur = Math.max(quantSize, Math.round((n.end - n.start)/quantSize)*quantSize);
+      return { midi: n.midi, dur };
+    });
+
+    const vfNotes = qnotes.map(n => {
+      const octave = Math.floor(n.midi/12) - 1;
+      const names = ['c','c#','d','d#','e','f','f#','g','g#','a','a#','b'];
+      let durName = 'q';
+      if (n.dur <= 0.25) durName = '16';
+      else if (n.dur <= 0.5) durName = '8';
+      else if (n.dur <= 1) durName = 'q';
+      else if (n.dur <= 2) durName = 'h';
+      else durName = 'w';
+      return { keys: [names[n.midi % 12] + '/' + octave], duration: durName };
+    });
+
+    logMsg(`🎶 Notas detectadas: ${vfNotes.length}`);
+    renderVex(vfNotes);
+    downloadPdfBtn.disabled = false;
+  };
+
+  function renderVex(vfNotes){
+    sheetDiv.innerHTML = '';
+    const VF = Vex.Flow;
+    const renderer = new VF.Renderer(sheetDiv, VF.Renderer.Backends.SVG);
+    renderer.resize(800, 200);
+    const context = renderer.getContext();
+    const stave = new VF.Stave(10, 40, 760);
+    stave.addClef('treble').setContext(context).draw();
+    const staveNotes = vfNotes.map(n => new VF.StaveNote({ keys: n.keys, duration: n.duration }));
+    const voice = new VF.Voice({ num_beats: 4, beat_value: 4 });
+    voice.addTickables(staveNotes);
+    new VF.Formatter().joinVoices([voice]).format([voice], 700);
+    voice.draw(context, stave);
+  }
+
+  downloadPdfBtn.onclick = async () => {
+    logMsg('📄 Gerando PDF...');
+    const canvas = await html2canvas(sheetDiv, {scale:2});
+    const imgData = canvas.toDataURL('image/png');
+    const { jsPDF } = window.jspdf;
+    const pdf = new jsPDF({ orientation:'landscape', unit:'px', format:[canvas.width, canvas.height] });
+    pdf.addImage(imgData, 'PNG', 0, 0, canvas.width, canvas.height);
+    pdf.save('partitura.pdf');
+    logMsg('✅ PDF salvo.');
+  };
+  </script>
+</body>
+</html>
